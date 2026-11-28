@@ -13,7 +13,9 @@ const textLayerBuilderCSS = await fetchText(pdfjsPath('text_layer_builder.css'))
 const annotationLayerBuilderCSS = await fetchText(pdfjsPath('annotation_layer_builder.css'))
 
 // ---- OmniReader: rendered-page cache + prefetch of neighbouring pages ----
-const CACHE_MAX = 10
+// memory budget for pre-rendered pages (bytes of RGBA pixels), not a page count:
+// at high zoom / HiDPI a single page can be tens of MB
+const CACHE_BUDGET = 96 * 1024 * 1024
 const pageIds = new WeakMap()
 let nextPageId = 0
 const pageKey = (page, scale) => {
@@ -29,13 +31,26 @@ const cacheGet = key => {
     if (v) { rasterCache.delete(key); rasterCache.set(key, v) }
     return v
 }
+const bytesOf = c => c.width * c.height * 4
+let cacheBytes = 0
+const cacheDrop = key => {
+    const old = rasterCache.get(key)
+    if (!old) return
+    rasterCache.delete(key)
+    cacheBytes -= bytesOf(old)
+    old.width = old.height = 0   // free the pixel buffer right away
+}
 const cachePut = (key, canvas) => {
     rasterCache.set(key, canvas)
-    while (rasterCache.size > CACHE_MAX) {
-        const [k, old] = rasterCache.entries().next().value
-        rasterCache.delete(k)
-        old.width = old.height = 0   // free memory right away
-    }
+    cacheBytes += bytesOf(canvas)
+    // keep at least the newest 2 pages, then evict least-recently-used until under budget
+    while (cacheBytes > CACHE_BUDGET && rasterCache.size > 2)
+        cacheDrop(rasterCache.keys().next().value)
+}
+export const clearRenderCache = () => {
+    for (const key of [...rasterCache.keys()]) cacheDrop(key)
+    cacheBytes = 0
+    prefetchGen++
 }
 const rasterize = (page, scale) => {
     const key = pageKey(page, scale)
@@ -51,6 +66,8 @@ const rasterize = (page, scale) => {
         canvas.width = viewport.width
         await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
         cachePut(key, canvas)
+        // the bitmap is cached, so drop pdf.js' intermediate data (operator lists, decoded images)
+        try { page.cleanup() } catch {}
         return canvas
     })().finally(() => inflight.delete(key))
     inflight.set(key, job)
@@ -249,6 +266,11 @@ export const makePDF = async file => {
     }
     book.getTOCFragment = doc => doc.documentElement
     book.getCover = async () => renderPage(await pdf.getPage(1), true)
-    book.destroy = () => pdf.destroy()
+    book.destroy = () => {
+        clearRenderCache()
+        for (const url of cache.values()) if (typeof url?.src === 'string') URL.revokeObjectURL(url.src)
+        cache.clear()
+        return pdf.destroy()
+    }
     return book
 }
