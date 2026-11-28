@@ -203,9 +203,52 @@ fn open_url(url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Make WebKit cache as little as possible: we show local documents, not websites,
+/// so the browser-style memory/page caches only cost RAM.
+#[cfg(target_os = "linux")]
+fn tune_webkit(app: &tauri::App) {
+    use tauri::Manager;
+    use webkit2gtk::{CacheModel, SettingsExt, WebContextExt, WebViewExt};
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.with_webview(|wv| {
+            let view = wv.inner();
+            if let Some(ctx) = view.context() {
+                ctx.set_cache_model(CacheModel::DocumentViewer);
+            }
+            if let Some(settings) = WebViewExt::settings(&view) {
+                settings.set_enable_page_cache(false); // no back/forward page snapshots
+                settings.set_enable_media(false); // no audio/video pipeline
+                settings.set_enable_webgl(false);
+            }
+        });
+    }
+}
+
+/// glibc malloc tuning, inherited by the WebKit child processes:
+/// big buffers (rendered PDF pages, images) are returned to the OS as soon as they are freed
+/// instead of staying in a fragmented heap. Values set by the user win.
+fn tune_malloc() {
+    for (key, val) in [
+        ("MALLOC_MMAP_THRESHOLD_", "65536"),
+        ("MALLOC_TRIM_THRESHOLD_", "131072"),
+        ("MALLOC_ARENA_MAX", "2"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, val);
+        }
+    }
+}
+
 fn main() {
+    // must run before any thread or child process starts
+    tune_malloc();
     migrate_from_old_name();
     tauri::Builder::default()
+        .setup(|_app| {
+            #[cfg(target_os = "linux")]
+            tune_webkit(_app);
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             read_file,
