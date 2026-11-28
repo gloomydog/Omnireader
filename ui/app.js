@@ -100,7 +100,7 @@ aside[epub|type~="note"], aside[epub|type~="rearnote"] { display: none; }
 // ---------- state ----------
 let view = null, book = null, bookKey = null, currentFile = null
 let isFixed = false, isPDF = false
-let tocView = null, saveTimer = null, last = null
+let tocView = null, saveTimer = null, last = null, coverURL = null
 let notes = []                    // highlights / notes of the open book
 const docIndex = new WeakMap()    // section document -> section index
 const wordAnns = new Map()        // CFI -> underline annotation for word-book words
@@ -251,7 +251,26 @@ async function openPath(path) {
 function closeBook() {
   clearTimeout(saveTimer)
   hideSelBar(); closeEditor()
-  if (view) { try { view.close() } catch {} view.remove() }
+  if (view) {
+    const b = view.book
+    try { view.close() } catch {}
+    view.remove()
+    // foliate-js doesn't release the book itself: free PDF.js documents, blob URLs, caches
+    try { b?.destroy?.() } catch {}
+  }
+  if (coverURL) { URL.revokeObjectURL(coverURL); coverURL = null }
+  // drop every reference into the old book's documents so they can be garbage-collected
+  last = null
+  pending = null
+  editing = null
+  for (const t of markTimers.values()) clearTimeout(t)
+  markTimers.clear()
+  $('#toc').replaceChildren()
+  $('#notes-list').replaceChildren()
+  $('#cover').removeAttribute('src')
+  dlog('book closed and released')
+  currentFile = null
+  wordAnns.clear()
   view = book = tocView = null
   notes = []
   body.classList.remove('fixed', 'immersive', 'dark-fixed', 'sepia-fixed')
@@ -333,7 +352,7 @@ async function openFile(file, key) {
   document.title = `${title} — OmniReader`
   win.setTitle(document.title).catch(() => {})
   const cover = $('#cover'); cover.removeAttribute('src')
-  Promise.resolve(book.getCover?.()).then(bl => bl && (cover.src = URL.createObjectURL(bl))).catch(() => {})
+  Promise.resolve(book.getCover?.()).then(bl => { if (bl) { coverURL = URL.createObjectURL(bl); cover.src = coverURL } }).catch(() => {})
 
   if (book.toc?.length) {
     tocView = createTOCView(book.toc, href => { view.goTo(href).catch(console.error); closePanels() })
